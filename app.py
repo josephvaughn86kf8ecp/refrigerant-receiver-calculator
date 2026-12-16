@@ -1,5 +1,5 @@
 import math, os
-from flask import Flask, request, jsonify, render_template_string
+from flask import Flask, request, jsonify, render_template_string, send_from_directory
 app = Flask(__name__)
 FACTORS = {
  "R-22":1.0000,"R-123":1.2405,"R-124":1.1425,"R-134a":1.0114,
@@ -28,7 +28,39 @@ label{display:block;margin:1rem 0 .3rem;font-weight:600}input,select{width:100%;
 <label>Diameter (inches)</label><input id=d type=number step=any inputmode=decimal placeholder="e.g. 12.75">
 <label>Height / Length (inches)</label><input id=h type=number step=any inputmode=decimal placeholder="e.g. 72">
 <label>Fill %</label><input id=f type=number step=any value=90>
-<div id=out></div><div id=sub></div><footer style="margin-top:3rem;color:#777;font-size:.9rem">Free for public use. Built and hosted by <a href="https://fullsitesolutions.com">FullSite Solutions</a>.</footer>
+<div id=out></div><div id=sub></div>
+<hr><h2>Source document</h2>
+<p><a href="/handbook.pdf" download>Download the DuPont Refrigerant Piping Handbook (PDF)</a> — the source for the receiver capacities and conversion factors above (Section 1, Refrigerant Receivers).</p>
+<h2>PT chart / superheat / subcooling</h2>
+<label>Refrigerant</label><select id=pr></select>
+<label>Saturation temperature (&deg;F) &rarr; pressure</label><input id=pt type=number step=any placeholder="e.g. 40">
+<div id=pout></div>
+<label>Suction pressure (psig) + suction line temp (&deg;F) &rarr; superheat</label>
+<input id=sp type=number step=any placeholder="psig"><input id=st type=number step=any placeholder="line temp F" style="margin-top:.4rem">
+<div id=shout></div>
+<label>Liquid pressure (psig) + liquid line temp (&deg;F) &rarr; subcooling</label>
+<input id=lp type=number step=any placeholder="psig"><input id=lt type=number step=any placeholder="line temp F" style="margin-top:.4rem">
+<div id=scout></div>
+<h2>Conversion factors (DuPont)</h2><div id=factors></div>
+<script>
+const PTREF=["R-22","R-410A","R-404A","R-134a","R-407C","R-507","R-32","R-1234yf"];
+const pr=document.getElementById('pr');
+PTREF.forEach(k=>{let o=document.createElement('option');o.value=k;o.textContent=k;pr.appendChild(o)});
+async function ptcalc(){
+ const t=document.getElementById('pt').value;
+ if(t){const j=await (await fetch(`/api/pt?refrigerant=${pr.value}&temp_f=${t}`)).json();
+  document.getElementById('pout').textContent=j.error?j.error:`${t}°F = ${j.pressure_psig} psig`;}
+ const sp=document.getElementById('sp').value,st=document.getElementById('st').value;
+ if(sp&&st){const j=await (await fetch(`/api/superheat?refrigerant=${pr.value}&pressure_psig=${sp}&line_temp_f=${st}`)).json();
+  document.getElementById('shout').textContent=j.error?j.error:`Sat ${j.sat_temp_f}°F, superheat ${j.superheat_f}°F`;}
+ const lp=document.getElementById('lp').value,lt=document.getElementById('lt').value;
+ if(lp&&lt){const j=await (await fetch(`/api/subcooling?refrigerant=${pr.value}&pressure_psig=${lp}&line_temp_f=${lt}`)).json();
+  document.getElementById('scout').textContent=j.error?j.error:`Sat ${j.sat_temp_f}°F, subcooling ${j.subcooling_f}°F`;}
+}
+document.querySelectorAll('#pr,#pt,#sp,#st,#lp,#lt').forEach(e=>e.addEventListener('input',ptcalc));
+document.getElementById('factors').innerHTML='<table>'+Object.entries(F).map(([k,v])=>`<tr><td>${k}</td><td>${v}</td></tr>`).join('')+'</table>';
+</script>
+<footer style="margin-top:3rem;color:#777;font-size:.9rem">Free for public use. Built and hosted by <a href="https://fullsitesolutions.com">FullSite Solutions</a>.</footer>
 <script>
 const F=__FACTORS__;
 const r=document.getElementById('r');
@@ -63,6 +95,47 @@ def api():
     return jsonify(refrigerant=refrigerant,diameter_in=d,length_in=h,fill_pct=fill,
                    charge_lbs=round(lbs,2),r22_capacity_lbs=round(r22,2),
                    factor=FACTORS[refrigerant],volume_ft3=round(vol,3))
+
+
+FLUIDS={"R-22":"R22","R-410A":"R410A","R-404A":"R404A","R-134a":"R134a","R-407C":"R407C","R-507":"R507A","R-32":"R32","R-1234yf":"R1234yf"}
+def _sat_pressure_psig(ref,temp_f):
+    from CoolProp.CoolProp import PropsSI
+    t_k=(temp_f-32)*5/9+273.15
+    pa=PropsSI("P","T",t_k,"Q",0,FLUIDS[ref])
+    return pa/6894.757-14.696
+def _sat_temp_f(ref,psig):
+    from CoolProp.CoolProp import PropsSI
+    pa=(psig+14.696)*6894.757
+    t_k=PropsSI("T","P",pa,"Q",0,FLUIDS[ref])
+    return (t_k-273.15)*9/5+32
+@app.route("/handbook.pdf")
+def handbook():
+    return send_from_directory(os.path.dirname(os.path.abspath(__file__)),
+        "DuPont-Refrigerant-Piping-Handbook.pdf",as_attachment=True)
+@app.route("/api/pt")
+def api_pt():
+    ref=request.args.get("refrigerant","R-22")
+    if ref not in FLUIDS: return jsonify(error="unknown refrigerant",valid=sorted(FLUIDS)),400
+    try: t=float(request.args["temp_f"])
+    except (KeyError,ValueError): return jsonify(error="temp_f required"),400
+    try: return jsonify(refrigerant=ref,temp_f=t,pressure_psig=round(_sat_pressure_psig(ref,t),1))
+    except Exception as e: return jsonify(error=str(e)),400
+def _sh_sc(kind):
+    ref=request.args.get("refrigerant","R-22")
+    if ref not in FLUIDS: return jsonify(error="unknown refrigerant",valid=sorted(FLUIDS)),400
+    try:
+        psig=float(request.args["pressure_psig"]); line=float(request.args["line_temp_f"])
+    except (KeyError,ValueError): return jsonify(error="pressure_psig and line_temp_f required"),400
+    try:
+        sat=_sat_temp_f(ref,psig)
+        val=(line-sat) if kind=="superheat" else (sat-line)
+        return jsonify(refrigerant=ref,pressure_psig=psig,line_temp_f=line,
+                       sat_temp_f=round(sat,1),**{kind+"_f":round(val,1)})
+    except Exception as e: return jsonify(error=str(e)),400
+@app.route("/api/superheat")
+def api_sh(): return _sh_sc("superheat")
+@app.route("/api/subcooling")
+def api_sc(): return _sh_sc("subcooling")
 
 @app.route("/health")
 def health(): return jsonify(ok=True)
